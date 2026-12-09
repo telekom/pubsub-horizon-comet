@@ -306,17 +306,17 @@ public class DeliveryService {
         );
     }
 
-    private String getCallbackUrlOrEmptyStr(SubscriptionEventMessage message) {
-        return callbackUrlCache.getDeliveryTargetInformation(message.getSubscriptionId())
+    private String getCallbackUrlOrEmptyStr(SubscriptionEventMessage subscriptionEventMessage) {
+        return callbackUrlCache.getDeliveryTargetInformation(subscriptionEventMessage.getSubscriptionId())
                 .map(DeliveryTargetInformation::getUrl)
                 .orElse("");
     }
 
-    private void openCircuitBreaker(SubscriptionEventMessage message) {
+    private void openCircuitBreaker(SubscriptionEventMessage subscriptionEventMessage) {
         circuitBreakerCacheService.openCircuitBreaker(
-                message.getSubscriptionId(),
-                message.getEvent().getType(),
-                message.getUuid(),
-                message.getEnvironment());
+                subscriptionEventMessage.getSubscriptionId(),
+                subscriptionEventMessage.getEvent().getType(),
+                subscriptionEventMessage.getUuid(),
+                subscriptionEventMessage.getEnvironment());
     }
 }
