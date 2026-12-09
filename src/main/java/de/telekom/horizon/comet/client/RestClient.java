@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -45,6 +46,9 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 @Component
 @Slf4j
 public class RestClient {
+    private static final Set<String> HTTP2_FORBIDDEN_HEADERS = Set.of(
+            "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"
+    );
 
     private final OAuth2TokenCache oAuth2TokenCache;
     private final CometConfig cometConfig;
@@ -118,16 +122,16 @@ public class RestClient {
     ) throws IOException, CouldNotFetchAccessTokenException {
         // encodes the payload into UTF-8
         final var payload = objectMapper.writeValueAsBytes(subscriptionEventMessage.getEvent());
-
         final var requestBuilder = AsyncRequestBuilder.post(callbackUrl);
-        addHeaderToRequest(requestBuilder, subscriptionEventMessage.getHttpHeaders(), subscriptionEventMessage.getEnvironment());
-        final var request = requestBuilder
-                .setEntity(new BasicAsyncEntityProducer(payload, ContentType.APPLICATION_JSON))
-                .build();
-
         final var callbackSpan = tracer.startDebugSpan("callback");
         callbackSpan.kind(Span.Kind.CLIENT);
+
         try (var ignored = tracer.withDebugSpanInScope(callbackSpan)) {
+            addHeaderToRequest(requestBuilder, subscriptionEventMessage.getHttpHeaders(), subscriptionEventMessage.getEnvironment());
+            final var request = requestBuilder
+                    .setEntity(new BasicAsyncEntityProducer(payload, ContentType.APPLICATION_JSON))
+                    .build();
+
             tracer.addTagsToSpanFromEventMessage(callbackSpan, subscriptionEventMessage);
             tracer.addTagsToSpanFromSubscriptionEventMessage(callbackSpan, subscriptionEventMessage);
             callbackSpan.tag("callbackUrl", callbackUrl);
@@ -183,7 +187,9 @@ public class RestClient {
     private void addHeaderToRequest(AsyncRequestBuilder requestBuilder, Map<String, List<String>> httpHeaders, String environment) throws CouldNotFetchAccessTokenException {
         if (httpHeaders != null) {
             httpHeaders.forEach((k, v) -> {
-                if (cometConfig.getHeaderPropagationBlacklist().stream().noneMatch(k::matches)) {
+                final var lowerKey = k.toLowerCase();
+                if (!HTTP2_FORBIDDEN_HEADERS.contains(lowerKey)
+                        && cometConfig.getHeaderPropagationBlacklist().stream().noneMatch(k::matches)) {
                     v.forEach(e -> requestBuilder.addHeader(k, e));
                 }
             });
