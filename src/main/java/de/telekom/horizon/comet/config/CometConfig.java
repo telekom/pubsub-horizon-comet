@@ -50,9 +50,6 @@ public class CometConfig {
     @Value("${horizon.kafka.consumerThreadpoolSize}")
     private int consumerThreadPoolSize;
 
-    @Value("${horizon.kafka.consumerQueueCapacity}")
-    private int consumerQueueCapacity;
-
     @Value("${comet.callback.redelivery-threadpool-size}")
     private int redeliveryThreadPoolSize;
 
