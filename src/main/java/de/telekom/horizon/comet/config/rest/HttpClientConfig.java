@@ -19,64 +19,50 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-
 /**
- * The {@code HttpClientConfig} class for creating and configuring the components related to HTTP client functionality.
+ * Configuration class for creating and configuring the async HTTP client components.
  */
 @Configuration
 public class HttpClientConfig {
 
-    /**
-     * The CometConfig instance for retrieving configuration parameters.
-     */
     private final CometConfig cometConfig;
 
-    /**
-     * Construct of a new {@code HttpClientConfig} with the specified CometConfig.
-     * @param cometConfig The CometConfig instance for retrieving configuration parameters.
-     */
     @Autowired
     public HttpClientConfig(CometConfig cometConfig) {
         this.cometConfig = cometConfig;
     }
 
-    /**
-     * Creates and configures the {@code RequestConfig} bean for request timeout settings.
-     *
-     * @return The configured {@code RequestConfig} bean.
-     */
     @Bean
     public RequestConfig requestConfig() {
+        final var maxTimeout = Timeout.ofMilliseconds(cometConfig.getMaxTimeout());
         return RequestConfig.custom()
-                .setConnectionRequestTimeout(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
+                .setConnectionRequestTimeout(maxTimeout)
+                .setResponseTimeout(maxTimeout)
                 .build();
     }
 
-    /**
-     * Creates and configures the {@code PoolingAsyncClientConnectionManager} bean used for managing HTTP connections.
-     *
-     * @return The configured {@code PoolingAsyncClientConnectionManager} bean.
-     */
     @Bean
     public PoolingAsyncClientConnectionManager poolingAsyncClientConnectionManager() {
+        final var maxTimeout = Timeout.ofMilliseconds(cometConfig.getMaxTimeout());
         return PoolingAsyncClientConnectionManagerBuilder.create()
                 .setDefaultConnectionConfig(ConnectionConfig.custom()
-                        .setConnectTimeout(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
+                        .setConnectTimeout(maxTimeout)
+                        .setSocketTimeout(maxTimeout)
                         .build())
                 .setDefaultTlsConfig(TlsConfig.custom()
                         .setVersionPolicy(HttpVersionPolicy.NEGOTIATE)
-                        //.setHandshakeTimeout(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
+                        .setHandshakeTimeout(maxTimeout)
                         .build())
                 .setMessageMultiplexing(true)
                 .setMaxConnTotal(cometConfig.getMaxConnections())
-                //todo: with h2 we might as well want to go with the default 5 here, due to streams
-                //.setMaxConnPerRoute(cometConfig.getMaxConnections())
+                .setMaxConnPerRoute(cometConfig.getMaxConnections())
                 .build();
     }
 
     @Bean
     public IOReactorConfig ioReactorConfig() {
         return IOReactorConfig.custom()
+                .setSoTimeout(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
                 .build();
     }
 
@@ -91,7 +77,6 @@ public class HttpClientConfig {
                 .setDefaultRequestConfig(requestConfig)
                 .evictExpiredConnections()
                 .evictIdleConnections(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
-                //.setKeepAliveStrategy(DefaultConnectionKeepAliveStrategy.INSTANCE)
                 .disableCookieManagement()
                 .disableAutomaticRetries()
                 .build();
