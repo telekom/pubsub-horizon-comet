@@ -4,22 +4,23 @@
 
 package de.telekom.horizon.comet.model;
 
-import brave.Span;
-import org.jspecify.annotations.Nullable;
+import de.telekom.horizon.comet.exception.CallbackUrlNotFoundException;
+
+import java.io.IOException;
 
 public sealed interface DeliveryOutcome {
 
-    @Nullable Span deliverySpan();
+    record CircuitBreakerOpen() implements DeliveryOutcome {}
 
-    record Delivered(@Nullable Span deliverySpan) implements DeliveryOutcome {}
+    record CallbackUrlMissing(CallbackUrlNotFoundException exception) implements DeliveryOutcome {}
 
-    record Waiting(@Nullable Span deliverySpan) implements DeliveryOutcome {}
+    record PermanentFailure(Exception exception) implements DeliveryOutcome {}
 
-    record Failed(@Nullable Exception exception, @Nullable Span deliverySpan) implements DeliveryOutcome {}
+    record RetryableFailure(IOException exception) implements DeliveryOutcome {}
 
-    record FailedWithoutDeduplication(Exception exception, @Nullable Span deliverySpan) implements DeliveryOutcome {}
+    record AccessTokenUnavailable() implements DeliveryOutcome {}
 
-    record Retry(@Nullable Exception exception, @Nullable Span deliverySpan) implements DeliveryOutcome {}
+    record HttpResponseReceived(int statusCode, String reasonPhrase) implements DeliveryOutcome {}
 
-    record Aborted(Exception exception, @Nullable Span deliverySpan) implements DeliveryOutcome {}
+    record HttpRequestFailed(Exception exception) implements DeliveryOutcome {}
 }
