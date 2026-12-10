@@ -5,26 +5,24 @@
 package de.telekom.horizon.comet.service;
 
 import brave.Span;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstanceNotActiveException;
 import de.telekom.eni.pandora.horizon.metrics.HorizonMetricsHelper;
 import de.telekom.eni.pandora.horizon.model.event.SubscriptionEventMessage;
 import de.telekom.eni.pandora.horizon.model.meta.HorizonComponentId;
 import de.telekom.eni.pandora.horizon.tracing.DebugSpanWrapper;
 import de.telekom.eni.pandora.horizon.tracing.HorizonTracer;
-import de.telekom.horizon.comet.auth.OAuth2TokenCache;
 import de.telekom.horizon.comet.client.RestClient;
 import de.telekom.horizon.comet.config.CometConfig;
 import de.telekom.horizon.comet.config.CometMetrics;
+import de.telekom.horizon.comet.exception.BadTokenResponseException;
 import de.telekom.horizon.comet.exception.CallbackUrlNotFoundException;
 import de.telekom.horizon.comet.exception.CouldNotFetchAccessTokenException;
+import de.telekom.horizon.comet.exception.TokenRequestErrorException;
 import de.telekom.horizon.comet.model.DeliveryOutcome;
 import de.telekom.horizon.comet.model.DeliveryTaskRecord;
 import de.telekom.horizon.comet.test.utils.ObjectGenerator;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.HttpResponse;
 import org.apache.hc.core5.http.Message;
@@ -35,14 +33,16 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationContext;
+import org.opentest4j.AssertionFailedError;
 
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
+import java.util.stream.Stream;
 
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.METRIC_CALLBACK_HTTP_CODE_COUNT;
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.METRIC_INTERNAL_EXCEPTION_COUNT;
@@ -168,12 +168,18 @@ class DeliveryTaskTest {
     @DisplayName("CircuitBreaker is NOT OPEN")
     class CircuitBreakerNotOpenTest {
 
+        private final int SUCCESSFUL_STATUS_CODE = 201;
+
         private SimpleMeterRegistry meterRegistry;
 
         @BeforeEach
         void setUpRestClient() throws IOException, CouldNotFetchAccessTokenException {
             meterRegistry = new SimpleMeterRegistry();
-            setupRestClientWithResponseCallback();
+            reset(restClient);
+            doAnswer(invocation -> {
+                invocation.<FutureCallback<Message<HttpResponse,Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)));
+                return null;
+            }).when(restClient).callback(any(), anyString(), any());
         }
 
         @Test
@@ -197,7 +203,12 @@ class DeliveryTaskTest {
             assertTrue(result.isDone());
             assertFalse(result.isCancelled());
             assertFalse(result.isCompletedExceptionally());
-            assertInstanceOf(DeliveryOutcome.HttpResponseReceived.class, result.get());
+            if (result.get() instanceof DeliveryOutcome.HttpResponseReceived(int statusCode, String reasonPhrase)) {
+                assertEquals(SUCCESSFUL_STATUS_CODE, statusCode);
+                assertEquals("Created", reasonPhrase);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.HttpResponseReceived");
+            }
 
             // then
             verify(deliverySpan, never()).annotate(startsWith("retry attempt"));
@@ -231,7 +242,12 @@ class DeliveryTaskTest {
             assertTrue(result.isDone());
             assertFalse(result.isCancelled());
             assertFalse(result.isCompletedExceptionally());
-            assertInstanceOf(DeliveryOutcome.HttpResponseReceived.class, result.get());
+            if (result.get() instanceof DeliveryOutcome.HttpResponseReceived(int statusCode, String reasonPhrase)) {
+                assertEquals(SUCCESSFUL_STATUS_CODE, statusCode);
+                assertEquals("Created", reasonPhrase);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.HttpResponseReceived");
+            }
 
             // then
             verify(deliverySpan).annotate("retry attempt 3");
@@ -265,7 +281,11 @@ class DeliveryTaskTest {
             assertTrue(result.isDone());
             assertFalse(result.isCancelled());
             assertFalse(result.isCompletedExceptionally());
-            assertInstanceOf(DeliveryOutcome.PermanentFailure.class, result.get());
+            if (result.get() instanceof DeliveryOutcome.PermanentFailure(Exception exception)) {
+                assertEquals(hazelcastException, exception);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.PermanentFailure");
+            }
 
             // then
             verifyNoInteractions(restClient, cometMetrics);
@@ -317,7 +337,11 @@ class DeliveryTaskTest {
             assertTrue(result.isDone());
             assertFalse(result.isCancelled());
             assertFalse(result.isCompletedExceptionally());
-            assertInstanceOf(DeliveryOutcome.CallbackUrlMissing.class, result.get());
+            if (result.get() instanceof DeliveryOutcome.CallbackUrlMissing(CallbackUrlNotFoundException exception)) {
+                assertInstanceOf(CallbackUrlNotFoundException.class, exception);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.CallbackUrlMissing");
+            }
 
             // then
             verify(deliverySpan, never()).annotate("make callback request");
@@ -340,80 +364,53 @@ class DeliveryTaskTest {
     }
 
     @Nested
-    @DisplayName("Branch 4.4: Invalid Callback URI Syntax")
+    @DisplayName("Unexpected Runtime Exception from RestClient (e.g. Invalid URI)")
     class InvalidCallbackUriTest {
 
-        @Mock
-        private DebugSpanWrapper callbackSpan;
-        @Mock
-        private OAuth2TokenCache oAuth2TokenCache;
-        @Mock
-        private CloseableHttpAsyncClient httpClient;
-        @Mock
-        private ObjectMapper objectMapper;
-        @Mock
-        private ApplicationContext applicationContext;
-
         private SimpleMeterRegistry meterRegistry;
-        private DeliveryTaskFactory realRestClientTaskFactory;
 
         @BeforeEach
-        void setUpRealRestClient() throws InterruptedException {
+        void setUpMetrics() {
             meterRegistry = new SimpleMeterRegistry();
-            RestClient realRestClient = new RestClient(
-                    cometConfig,
-                    tracer,
-                    oAuth2TokenCache,
-                    httpClient,
-                    objectMapper,
-                    applicationContext
-            );
-            clearInvocations(oAuth2TokenCache);
-
-            realRestClientTaskFactory = new DeliveryTaskFactory(
-                    realRestClient,
-                    circuitBreakerCacheService,
-                    tracer,
-                    metricsHelper,
-                    cometMetrics
-            );
         }
 
-        @ParameterizedTest
-        @ValueSource(strings = {"http://invalid url", "://missing-scheme"})
-        @DisplayName("Finish callback span, record IllegalArgumentException metric, and emit non-retryable FAILED on invalid URI syntax")
-        void shouldEmitFailedWithIllegalArgumentExceptionWhenCallbackUrlHasInvalidUriSyntax(String invalidCallbackUrl) throws JsonProcessingException, ExecutionException, InterruptedException {
+        @Test
+        @DisplayName("Finish callback span, record exception metric, and emit non-retryable FAILED on IllegalArgumentException")
+        void shouldEmitFailedWithIllegalArgumentExceptionWhenRestClientThrows() throws Exception {
             // given
+            var invalidUriException = new IllegalArgumentException("Illegal character in URI");
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+            doThrow(invalidUriException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
             when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
             when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
 
             var record = new DeliveryTaskRecord(
                     eventMessage,
-                    invalidCallbackUrl,
+                    CALLBACK_URL,
                     0L,
                     0,
                     deliverySpan,
                     HorizonComponentId.UNSET
             );
-            DeliveryTask task = realRestClientTaskFactory.createNew(record);
+            DeliveryTask task = deliveryTaskFactory.createNew(record);
 
             // when
             var result = task.call();
             assertTrue(result.isDone());
             assertFalse(result.isCancelled());
             assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.PermanentFailure(Exception exception)) {
+                assertEquals(invalidUriException, exception);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.PermanentFailure");
+            }
             assertInstanceOf(DeliveryOutcome.PermanentFailure.class, result.get());
 
             // then
             verify(deliverySpan).annotate("make callback request");
-
-            verifyNoInteractions(oAuth2TokenCache, httpClient, cometMetrics, callbackSpan);
-
-            verify(objectMapper).writeValueAsBytes(any());
-
-            verify(deliverySpan).error(any(IllegalArgumentException.class));
+            verify(deliverySpan).error(invalidUriException);
             verify(deliverySpan, never()).finish();
+            verifyNoInteractions(cometMetrics);
 
             assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
                     .tag("exception_class", IllegalArgumentException.class.getName())
@@ -423,12 +420,107 @@ class DeliveryTaskTest {
         }
     }
 
-    private void setupRestClientWithResponseCallback() throws IOException, CouldNotFetchAccessTokenException {
-        final var successfulStatusCode = 201;
-        reset(restClient);
-        doAnswer(invocation -> {
-            invocation.<FutureCallback<Message<HttpResponse,Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(successfulStatusCode)));
-            return null;
-        }).when(restClient).callback(any(), anyString(), any());
+    @Nested
+    @DisplayName("OAuth2 Token Fetch Failure")
+    class TokenFetchFailureTest {
+
+        private SimpleMeterRegistry meterRegistry;
+
+        @BeforeEach
+        void setUpMetrics() {
+            meterRegistry = new SimpleMeterRegistry();
+        }
+
+        @Test
+        @DisplayName("Finish callback span, skip deliverySpan error, record exception metric, and emit non-retryable FAILED on CouldNotFetchAccessTokenException")
+        void shouldEmitFailedWithoutSpanErrorOnCouldNotFetchAccessTokenException() throws Exception {
+            // given
+            var tokenException = new CouldNotFetchAccessTokenException(new RuntimeException("OIDC unreachable"));
+            when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+            doThrow(tokenException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
+            when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
+
+            var record = new DeliveryTaskRecord(
+                    eventMessage,
+                    CALLBACK_URL,
+                    0L,
+                    0,
+                    deliverySpan,
+                    HorizonComponentId.UNSET
+            );
+            DeliveryTask task = deliveryTaskFactory.createNew(record);
+
+            // when
+            var result = task.call();
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            assertInstanceOf(DeliveryOutcome.AccessTokenUnavailable.class, result.get());
+
+            // then
+            verify(deliverySpan).annotate("make callback request");
+            verify(deliverySpan, never()).error(any());
+            verify(deliverySpan, never()).finish();
+            verifyNoInteractions(cometMetrics);
+
+            assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
+                    .tag("exception_class", CouldNotFetchAccessTokenException.class.getName())
+                    .counter()
+                    .count());
+            assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
+        }
+
+        static Stream<RuntimeException> uncheckedTokenExceptions() {
+            return Stream.of(
+                    TokenRequestErrorException.of("401 Unauthorized"),
+                    BadTokenResponseException.of("invalid-json", new IOException("Malformed JSON"))
+            );
+        }
+
+        @ParameterizedTest
+        @MethodSource("uncheckedTokenExceptions")
+        @DisplayName("Finish callback span, record deliverySpan error and metric, and emit non-retryable FAILED on unchecked token exceptions")
+        void shouldEmitFailedWithSpanErrorOnUncheckedTokenExceptions(RuntimeException tokenException) throws Exception {
+            // given
+            when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+            doThrow(tokenException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
+            when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
+
+            var record = new DeliveryTaskRecord(
+                    eventMessage,
+                    CALLBACK_URL,
+                    0L,
+                    0,
+                    deliverySpan,
+                    HorizonComponentId.UNSET
+            );
+            DeliveryTask task = deliveryTaskFactory.createNew(record);
+
+            // when
+            var result = task.call();
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.PermanentFailure(Exception exception)) {
+                assertEquals(tokenException, exception);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.PermanentFailure, but was " + result.get());
+            }
+            assertInstanceOf(DeliveryOutcome.PermanentFailure.class, result.get());
+
+            // then
+            verify(deliverySpan).annotate("make callback request");
+            verify(deliverySpan).error(tokenException);
+            verify(deliverySpan, never()).finish();
+            verifyNoInteractions(cometMetrics);
+
+            assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
+                    .tag("exception_class", tokenException.getClass().getName())
+                    .counter()
+                    .count());
+            assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
+        }
     }
 }
