@@ -43,6 +43,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.opentest4j.AssertionFailedError;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 
@@ -576,6 +577,69 @@ class DeliveryTaskTest {
 
             assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
                     .tag("exception_class", JsonMappingException.class.getName())
+                    .counter()
+                    .count());
+            assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
+        }
+    }
+
+    @Nested
+    @DisplayName("HTTP Callback I/O Failure")
+    class IoFailureTest {
+
+        private SimpleMeterRegistry meterRegistry;
+
+        @BeforeEach
+        void setUpMetrics() {
+            meterRegistry = new SimpleMeterRegistry();
+        }
+
+        static Stream<IOException> ioExceptions() {
+            return Stream.of(
+                    new IOException("Connection reset"),
+                    new SocketTimeoutException("Read timed out")
+            );
+        }
+
+        @ParameterizedTest
+        @MethodSource("ioExceptions")
+        @DisplayName("Finish callback span, record error and metric, and emit retryable FAILED on IOException")
+        void shouldEmitRetryableFailedOnIoException(IOException ioException) throws Exception {
+            // given
+            when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+            doThrow(ioException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
+            when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
+
+            var record = new DeliveryTaskRecord(
+                    eventMessage,
+                    CALLBACK_URL,
+                    0L,
+                    0,
+                    deliverySpan,
+                    HorizonComponentId.UNSET
+            );
+            DeliveryTask task = deliveryTaskFactory.createNew(record);
+
+            // when
+            var result = task.call();
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.RetryableFailure(IOException exception)) {
+                assertEquals(ioException, exception);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.RetryableFailure");
+            }
+
+            // then
+            verify(deliverySpan).annotate("make callback request");
+            verify(deliverySpan).error(ioException);
+            verify(deliverySpan, never()).finish();
+            verifyNoInteractions(cometMetrics);
+
+            assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
+                    .tag("exception_class", ioException.getClass().getName())
                     .counter()
                     .count());
             assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
