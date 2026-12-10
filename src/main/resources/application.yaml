@@ -87,9 +87,10 @@ horizon:
   cache:
     enabled: true
     local-subscription-cache:
-      enabled: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_ENABLED:true}
+      enabled: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_ENABLED:false}
       fallback-mode: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_FALLBACK_MODE:hazelcast-with-mongo-fallback}
       snapshot-collection: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_SNAPSHOT_COLLECTION:subscriptions.subscriber.horizon.telekom.de.v1-snapshots}
+      mongo-load-timeout: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_MONGO_LOAD_TIMEOUT:60s}
       stale-local-cache-read-grace-period: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_STALE_LOCAL_CACHE_READ_GRACE_PERIOD:300s}
       require-local-cache-at-startup: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_REQUIRE_LOCAL_CACHE_AT_STARTUP:true}
       initial-snapshot-timeout: ${COMET_CACHE_LOCAL_SUBSCRIPTION_CACHE_INITIAL_SNAPSHOT_TIMEOUT:15s}
