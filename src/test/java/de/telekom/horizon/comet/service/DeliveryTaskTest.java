@@ -5,6 +5,8 @@
 package de.telekom.horizon.comet.service;
 
 import brave.Span;
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.hazelcast.core.HazelcastInstanceNotActiveException;
 import de.telekom.eni.pandora.horizon.metrics.HorizonMetricsHelper;
 import de.telekom.eni.pandora.horizon.model.event.SubscriptionEventMessage;
@@ -518,6 +520,62 @@ class DeliveryTaskTest {
 
             assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
                     .tag("exception_class", tokenException.getClass().getName())
+                    .counter()
+                    .count());
+            assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
+        }
+    }
+
+    @Nested
+    @DisplayName("JSON Serialization Failure")
+    class JsonProcessingFailureTest {
+
+        private SimpleMeterRegistry meterRegistry;
+
+        @BeforeEach
+        void setUpMetrics() {
+            meterRegistry = new SimpleMeterRegistry();
+        }
+
+        @Test
+        @DisplayName("Finish callback span, record error and metric, and emit non-retryable FAILED on JsonProcessingException")
+        void shouldEmitNonRetryableFailedOnJsonProcessingException() throws Exception {
+            // given
+            var jsonException = JsonMappingException.from((JsonGenerator) null, "Failed to serialize event");
+            when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+            doThrow(jsonException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
+            when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
+
+            var record = new DeliveryTaskRecord(
+                    eventMessage,
+                    CALLBACK_URL,
+                    0L,
+                    0,
+                    deliverySpan,
+                    HorizonComponentId.UNSET
+            );
+            DeliveryTask task = deliveryTaskFactory.createNew(record);
+
+            // when
+            var result = task.call();
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.PermanentFailure(Exception exception)) {
+                assertEquals(jsonException, exception);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.PermanentFailure");
+            }
+
+            // then
+            verify(deliverySpan).annotate("make callback request");
+            verify(deliverySpan).error(jsonException);
+            verify(deliverySpan, never()).finish();
+            verifyNoInteractions(cometMetrics);
+
+            assertEquals(1.0, meterRegistry.get(METRIC_INTERNAL_EXCEPTION_COUNT)
+                    .tag("exception_class", JsonMappingException.class.getName())
                     .counter()
                     .count());
             assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
