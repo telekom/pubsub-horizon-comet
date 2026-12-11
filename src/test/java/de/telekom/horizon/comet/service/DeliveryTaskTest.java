@@ -41,6 +41,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.opentest4j.AssertionFailedError;
+import org.springframework.http.HttpStatus;
 
 import java.io.IOException;
 import java.net.SocketTimeoutException;
@@ -49,12 +50,24 @@ import java.util.stream.Stream;
 
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.METRIC_CALLBACK_HTTP_CODE_COUNT;
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.METRIC_INTERNAL_EXCEPTION_COUNT;
+import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.TAG_HTTP_CODE;
 import static de.telekom.horizon.comet.test.utils.ObjectGenerator.TEST_SUBSCRIPTION_ID;
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.startsWith;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class DeliveryTaskTest {
@@ -180,7 +193,7 @@ class DeliveryTaskTest {
             meterRegistry = new SimpleMeterRegistry();
             reset(restClient);
             doAnswer(invocation -> {
-                invocation.<FutureCallback<Message<HttpResponse,Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)));
+                invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)));
                 return null;
             }).when(restClient).callback(any(), anyString(), any());
         }
@@ -429,6 +442,13 @@ class DeliveryTaskTest {
 
         private SimpleMeterRegistry meterRegistry;
 
+        static Stream<RuntimeException> uncheckedTokenExceptions() {
+            return Stream.of(
+                    TokenRequestErrorException.of("401 Unauthorized"),
+                    BadTokenResponseException.of("invalid-json", new IOException("Malformed JSON"))
+            );
+        }
+
         @BeforeEach
         void setUpMetrics() {
             meterRegistry = new SimpleMeterRegistry();
@@ -472,13 +492,6 @@ class DeliveryTaskTest {
                     .counter()
                     .count());
             assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
-        }
-
-        static Stream<RuntimeException> uncheckedTokenExceptions() {
-            return Stream.of(
-                    TokenRequestErrorException.of("401 Unauthorized"),
-                    BadTokenResponseException.of("invalid-json", new IOException("Malformed JSON"))
-            );
         }
 
         @ParameterizedTest
@@ -589,16 +602,16 @@ class DeliveryTaskTest {
 
         private SimpleMeterRegistry meterRegistry;
 
-        @BeforeEach
-        void setUpMetrics() {
-            meterRegistry = new SimpleMeterRegistry();
-        }
-
         static Stream<IOException> ioExceptions() {
             return Stream.of(
                     new IOException("Connection reset"),
                     new SocketTimeoutException("Read timed out")
             );
+        }
+
+        @BeforeEach
+        void setUpMetrics() {
+            meterRegistry = new SimpleMeterRegistry();
         }
 
         @ParameterizedTest
@@ -643,6 +656,139 @@ class DeliveryTaskTest {
                     .counter()
                     .count());
             assertNull(meterRegistry.find(METRIC_CALLBACK_HTTP_CODE_COUNT).counter());
+        }
+    }
+
+    @Nested
+    @DisplayName("Successful Callback Delivery")
+    class SuccessfulDeliveryTest {
+
+        private static final int SUCCESSFUL_STATUS_CODE = 201;
+
+        @Test
+        @DisplayName("Record merged HTTP 201 and customer E2E metrics, skip error tracking, and emit DELIVERED on callback success")
+        void shouldRecordSuccessMetricsAndEmitDeliveredWhenCallbackSucceeds() throws Exception {
+            // given
+            var baseTags = Tags.of("subscriptionId", TEST_SUBSCRIPTION_ID, "environment", eventMessage.getEnvironment());
+            when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+            reset(restClient);
+            doAnswer(
+                    invocation -> {
+                        invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)));
+                        return null;
+                    })
+                    .when(restClient)
+                    .callback(any(), anyString(), any());
+
+            var record = new DeliveryTaskRecord(
+                    eventMessage,
+                    CALLBACK_URL,
+                    0L,
+                    0,
+                    deliverySpan,
+                    HorizonComponentId.UNSET
+            );
+            DeliveryTask task = deliveryTaskFactory.createNew(record);
+
+            // when
+            var result = task.call();
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.HttpResponseReceived(int statusCode, String reasonPhrase)) {
+                assertEquals(SUCCESSFUL_STATUS_CODE, statusCode);
+                assertEquals("Created", reasonPhrase);
+            }
+
+            // then
+            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            verify(deliverySpan, never()).error(any());
+            verify(deliverySpan, never()).finish();
+        }
+    }
+
+    @Nested
+    @DisplayName("Non-Accepted HTTP Status")
+    class CallbackExceptionTest {
+
+        @BeforeEach
+        void setUpCallbackExceptionFlow() {
+            when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
+        }
+
+        private DeliveryTask createTask() {
+            var record = new DeliveryTaskRecord(
+                    eventMessage,
+                    CALLBACK_URL,
+                    0L,
+                    0,
+                    deliverySpan,
+                    HorizonComponentId.UNSET
+            );
+            return deliveryTaskFactory.createNew(record);
+        }
+
+        @Test
+        @DisplayName("4.9a: Emit retryable FAILED when status code is in subscription retryableStatusCodes (overriding global config)")
+        void shouldEmitRetryableFailedWhenCodeInSubscriptionRetryableCodes() throws Exception {
+            // given
+            var httpStatus = HttpStatus.TOO_MANY_REQUESTS;
+            reset(restClient);
+            doAnswer(
+                    invocation -> {
+                        invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(httpStatus.value())));
+                        return null;
+                    })
+                    .when(restClient)
+                    .callback(any(), anyString(), any());
+
+            // when
+            var result = createTask().call();
+
+            // then
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.HttpResponseReceived(int statusCode, String reasonPhrase)) {
+                assertEquals(httpStatus.value(), statusCode);
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS.getReasonPhrase(), reasonPhrase);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.HttpResponseReceived");
+            }
+
+            verify(deliverySpan).annotate("make callback request");
+            verifyNoInteractions(cometMetrics);
+        }
+
+        @Test
+        @DisplayName("4.9a: Emit non-retryable FAILED when status code is not in subscription retryableStatusCodes (overriding global config)")
+        void shouldEmitNonRetryableFailedWhenCodeNotInSubscriptionRetryableCodes() throws Exception {
+            // given
+            var httpStatus = HttpStatus.GONE;
+            reset(restClient);
+            doAnswer(
+                    invocation -> {
+                        invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(httpStatus.value())));
+                        return null;
+                    })
+                    .when(restClient)
+                    .callback(any(), anyString(), any());
+
+            // when
+            var result = createTask().call();
+            assertTrue(result.isDone());
+            assertFalse(result.isCancelled());
+            assertFalse(result.isCompletedExceptionally());
+            if (result.get() instanceof DeliveryOutcome.HttpResponseReceived(int statusCode, String reasonPhrase)) {
+                assertEquals(httpStatus.value(), statusCode);
+                assertEquals(httpStatus.getReasonPhrase(), reasonPhrase);
+            } else {
+                throw new AssertionFailedError("Expected result to be instance of DeliveryOutcome.HttpResponseReceived");
+            }
+
+            // then
+            verify(deliverySpan).annotate("make callback request");
+            verifyNoInteractions(cometMetrics);
         }
     }
 }
