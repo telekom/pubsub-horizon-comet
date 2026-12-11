@@ -50,7 +50,6 @@ import java.util.stream.Stream;
 
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.METRIC_CALLBACK_HTTP_CODE_COUNT;
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.METRIC_INTERNAL_EXCEPTION_COUNT;
-import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.TAG_HTTP_CODE;
 import static de.telekom.horizon.comet.test.utils.ObjectGenerator.TEST_SUBSCRIPTION_ID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -669,7 +668,6 @@ class DeliveryTaskTest {
         @DisplayName("Record merged HTTP 201 and customer E2E metrics, skip error tracking, and emit DELIVERED on callback success")
         void shouldRecordSuccessMetricsAndEmitDeliveredWhenCallbackSucceeds() throws Exception {
             // given
-            var baseTags = Tags.of("subscriptionId", TEST_SUBSCRIPTION_ID, "environment", eventMessage.getEnvironment());
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
             reset(restClient);
             doAnswer(
