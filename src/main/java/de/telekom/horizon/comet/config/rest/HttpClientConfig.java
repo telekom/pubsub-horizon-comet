@@ -12,7 +12,9 @@ import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
+import org.apache.hc.core5.http.config.Http1Config;
 import org.apache.hc.core5.http2.HttpVersionPolicy;
+import org.apache.hc.core5.http2.config.H2Config;
 import org.apache.hc.core5.reactor.IOReactorConfig;
 import org.apache.hc.core5.util.Timeout;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -79,6 +81,7 @@ public class HttpClientConfig {
                 .evictIdleConnections(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
                 .disableCookieManagement()
                 .disableAutomaticRetries()
+                .disableRedirectHandling()
                 .build();
         client.start();
 
