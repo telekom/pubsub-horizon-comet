@@ -23,7 +23,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.HttpResponse;
-import org.apache.hc.core5.http.Message;
 import org.springframework.http.HttpStatus;
 
 import java.io.IOException;
@@ -135,10 +134,10 @@ public class DeliveryTask implements Callable<CompletableFuture<DeliveryOutcome>
         try {
             restClient.callback(subscriptionEventMessage, callbackUrlOrEmptyStr, new FutureCallback<>() {
                 @Override
-                public void completed(Message<HttpResponse, Void> response) {
-                    final var reasonPhrase = Objects.requireNonNullElse(response.getHead().getReasonPhrase(), "");
+                public void completed(HttpResponse response) {
+                    final var reasonPhrase = Objects.requireNonNullElse(response.getReasonPhrase(), "");
                     outcomeFuture.complete(new DeliveryOutcome.HttpResponseReceived(
-                            response.getHead().getCode(),
+                            response.getCode(),
                             reasonPhrase
                     ));
                 }

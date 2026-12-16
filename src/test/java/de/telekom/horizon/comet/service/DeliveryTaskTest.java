@@ -27,7 +27,6 @@ import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.HttpResponse;
-import org.apache.hc.core5.http.Message;
 import org.apache.hc.core5.http.message.BasicHttpResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -192,7 +191,7 @@ class DeliveryTaskTest {
             meterRegistry = new SimpleMeterRegistry();
             reset(restClient);
             doAnswer(invocation -> {
-                invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)));
+                invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE));
                 return null;
             }).when(restClient).callback(any(), anyString(), any());
         }
@@ -672,7 +671,7 @@ class DeliveryTaskTest {
             reset(restClient);
             doAnswer(
                     invocation -> {
-                        invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)));
+                        invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE));
                         return null;
                     })
                     .when(restClient)
@@ -734,7 +733,7 @@ class DeliveryTaskTest {
             reset(restClient);
             doAnswer(
                     invocation -> {
-                        invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(httpStatus.value())));
+                        invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(httpStatus.value()));
                         return null;
                     })
                     .when(restClient)
@@ -766,7 +765,7 @@ class DeliveryTaskTest {
             reset(restClient);
             doAnswer(
                     invocation -> {
-                        invocation.<FutureCallback<Message<HttpResponse, Void>>>getArgument(2).completed(new Message<>(new BasicHttpResponse(httpStatus.value())));
+                        invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(httpStatus.value()));
                         return null;
                     })
                     .when(restClient)

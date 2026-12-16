@@ -59,9 +59,9 @@ class RestClientTest extends AbstractIntegrationTest {
     @Mock
     ApplicationContext context;
     @Mock
-    FutureCallback<Message<HttpResponse,Void>> futureCallback;
+    FutureCallback<HttpResponse> futureCallback;
     @Mock
-    Message<HttpResponse,Void> response;
+    HttpResponse response;
     @Mock
     DebugSpanWrapper callbackSpan;
 
@@ -72,7 +72,7 @@ class RestClientTest extends AbstractIntegrationTest {
     void initMock() throws InterruptedException {
         when(cometConfig.getHeaderPropagationBlacklist()).thenReturn(List.of("x-spacegate-token", "authorization", "content-length", "host", "accept.*", "x-forwarded.*"));
         doAnswer(invocation -> {
-            invocation.<FutureCallback<Message<HttpResponse,Void>>>getArgument(2).completed(response);
+            invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(response);
             return null;
         }).when(closeableHttpClient).execute(any(AsyncRequestProducer.class), any(), any());
         this.restClient = spy(new RestClient(cometConfig, horizonTracer, oAuth2TokenCache, closeableHttpClient, new ObjectMapper(), context));

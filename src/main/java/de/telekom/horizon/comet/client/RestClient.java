@@ -15,13 +15,15 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.EntityDetails;
+import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpResponse;
-import org.apache.hc.core5.http.Message;
 import org.apache.hc.core5.http.message.BasicHeader;
+import org.apache.hc.core5.http.nio.AsyncResponseConsumer;
+import org.apache.hc.core5.http.nio.CapacityChannel;
 import org.apache.hc.core5.http.nio.entity.BasicAsyncEntityProducer;
-import org.apache.hc.core5.http.nio.entity.DiscardingEntityConsumer;
 import org.apache.hc.core5.http.nio.support.AsyncRequestBuilder;
-import org.apache.hc.core5.http.nio.support.BasicResponseConsumer;
+import org.apache.hc.core5.http.protocol.HttpContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ApplicationContext;
@@ -31,6 +33,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,6 +59,31 @@ public class RestClient {
     private final CloseableHttpAsyncClient httpClient;
     private final ObjectMapper objectMapper;
     private final ApplicationContext context;
+
+    private final AsyncResponseConsumer<HttpResponse> asyncResponseConsumer = new AsyncResponseConsumer<>() {
+        //@formatter:off
+        @Override
+        public void consumeResponse(HttpResponse response, EntityDetails entityDetails, HttpContext context, FutureCallback<HttpResponse> resultCallback) {
+            resultCallback.completed(response);
+        }
+
+        @Override
+        public void updateCapacity(CapacityChannel capacityChannel) throws IOException {
+            capacityChannel.update(Integer.MAX_VALUE);
+        }
+
+        @Override
+        public void releaseResources() {}
+        @Override
+        public void consume(ByteBuffer src) {}
+        @Override
+        public void streamEnd(List<? extends Header> trailers) {}
+        @Override
+        public void informationResponse(HttpResponse response, HttpContext context) {}
+        @Override
+        public void failed(Exception cause) {}
+        //@formatter:on
+    };
 
     /**
      * Construct of a new {@code RestClient} with the specified params.
@@ -118,7 +146,7 @@ public class RestClient {
     public void callback(
             final SubscriptionEventMessage subscriptionEventMessage,
             final String callbackUrl,
-            final FutureCallback<Message<HttpResponse, Void>> responseHandler
+            final FutureCallback<HttpResponse> responseHandler
     ) throws IOException, CouldNotFetchAccessTokenException {
         // encodes the payload into UTF-8
         final var payload = objectMapper.writeValueAsBytes(subscriptionEventMessage.getEvent());
@@ -139,10 +167,10 @@ public class RestClient {
 
             httpClient.execute(
                     request,
-                    new BasicResponseConsumer<>(new DiscardingEntityConsumer<>()),
-                    new FutureCallback<Message<HttpResponse, Void>>() {
+                    asyncResponseConsumer,
+                    new FutureCallback<>() {
                         @Override
-                        public void completed(Message<HttpResponse, Void> response) {
+                        public void completed(HttpResponse response) {
                             callbackSpan.finish();
                             responseHandler.completed(response);
                         }
