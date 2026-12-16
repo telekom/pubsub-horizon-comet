@@ -28,8 +28,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 @Slf4j
 @Service
@@ -78,15 +80,17 @@ public class DeliveryService {
         redeliveryTaskExecutor.shutdown();
     }
 
-    public void deliver(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId messageSource) {
-        deliveryTaskExecutor.execute(
-                tracer.withCurrentTraceContext(() -> {
-                    final var deliverySpan = tracer.startSpan("delivery");
-                    deliverySpan.kind(Span.Kind.CLIENT);
-                    final var deliveryTask = createDeliveryTask(subscriptionEventMessage, 0, 0, deliverySpan, messageSource);
-                    executeDeliveryTask(deliveryTask, subscriptionEventMessage, deliverySpan, messageSource);
-                })
-        );
+    public CompletableFuture<Void> deliver(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId messageSource) {
+        return deliveryTaskExecutor
+                .submitCompletable(
+                        tracer.withCurrentContext(() -> {
+                            final var deliverySpan = tracer.startSpan("delivery");
+                            deliverySpan.kind(Span.Kind.CLIENT);
+                            final var deliveryTask = createDeliveryTask(subscriptionEventMessage, 0, 0, deliverySpan, messageSource);
+                            return executeDeliveryTask(deliveryTask, subscriptionEventMessage, deliverySpan, messageSource);
+                        })
+                )
+                .thenCompose(Function.identity());
     }
 
     private DeliveryTask createDeliveryTask(
@@ -101,9 +105,9 @@ public class DeliveryService {
         return deliveryTaskFactory.createNew(record);
     }
 
-    private void executeDeliveryTask(DeliveryTask deliveryTask, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {
-        deliveryTask
-                .call()
+    private CompletableFuture<Void> executeDeliveryTask(DeliveryTask deliveryTask, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {
+        final var deliveryTaskOutcome = deliveryTask.call();
+        deliveryTaskOutcome
                 .thenAcceptAsync(
                         outcome -> handleDeliveryOutcome(deliveryTask, outcome, message, deliverySpan, messageSource),
                         deliveryTaskExecutor
@@ -112,6 +116,8 @@ public class DeliveryService {
                     log.error("Unexpected error handling delivery outcome for event with id {}", message.getUuid(), throwable);
                     return null;
                 });
+
+        return deliveryTaskOutcome.thenRunAsync(() -> {}, deliveryTaskExecutor);
     }
 
     private void handleDeliveryOutcome(DeliveryTask deliveryTask, DeliveryOutcome outcome, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {

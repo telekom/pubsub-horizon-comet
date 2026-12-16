@@ -170,9 +170,12 @@ public class SubscribedEventMessageHandler {
         log.debug("Set event to DELIVERING and start delivery for subscriptionId {}", subscriptionEventMessage.getSubscriptionId());
         CompletableFuture<SendResult<String, String>> afterStatusSendFuture = stateService.updateState(Status.DELIVERING, subscriptionEventMessage, null);
         cometMetrics.recordE2eEventLatencyAndExtendMetadata(subscriptionEventMessage, MetricNames.EndToEndLatencyTardis, clientId);
-        deliveryService.deliver(subscriptionEventMessage, clientId); // Starts async task in pool
+        final var deliveryOutcomeFuture = deliveryService.deliver(subscriptionEventMessage, clientId); // Starts async task in pool
 
-        return afterStatusSendFuture;
+        return deliveryOutcomeFuture
+                // error handling is done in DeliveryService
+                .exceptionally(ex -> null)
+                .thenCombine(afterStatusSendFuture, (unused, stringStringSendResult) -> stringStringSendResult);
     }
 
     /**
