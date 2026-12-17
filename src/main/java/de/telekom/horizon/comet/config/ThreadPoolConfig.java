@@ -35,7 +35,7 @@ public class ThreadPoolConfig {
         deliveryTaskExecutor.setAwaitTerminationSeconds(20);
         deliveryTaskExecutor.setCorePoolSize(cometConfig.getConsumerThreadPoolSize());
         deliveryTaskExecutor.setMaxPoolSize(cometConfig.getConsumerThreadPoolSize());
-        deliveryTaskExecutor.setQueueCapacity(cometConfig.getConsumerQueueCapacity());
+        deliveryTaskExecutor.setQueueCapacity(Integer.MAX_VALUE);
 
         return deliveryTaskExecutor;
     }

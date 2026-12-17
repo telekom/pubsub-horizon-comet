@@ -4,6 +4,7 @@
 
 package de.telekom.horizon.comet.service;
 
+import brave.Span;
 import com.hazelcast.core.HazelcastInstanceNotActiveException;
 import de.telekom.eni.pandora.horizon.cache.service.DeDuplicationService;
 import de.telekom.eni.pandora.horizon.model.event.Status;
@@ -13,12 +14,11 @@ import de.telekom.eni.pandora.horizon.tracing.HorizonTracer;
 import de.telekom.horizon.comet.cache.CallbackUrlCache;
 import de.telekom.horizon.comet.cache.DeliveryTargetInformation;
 import de.telekom.horizon.comet.config.CometConfig;
-import de.telekom.horizon.comet.exception.CallbackUrlNotFoundException;
-import de.telekom.horizon.comet.exception.CouldNotFetchAccessTokenException;
-import de.telekom.horizon.comet.model.DeliveryResult;
+import de.telekom.horizon.comet.model.DeliveryOutcome;
 import de.telekom.horizon.comet.model.DeliveryTaskRecord;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -28,56 +28,41 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
-/**
- * The {@code DeliveryService} for handling event deliveries and managing delivery tasks.
- * This service is responsible for delivering subscription events, handling delivery results,
- * and managing delivery task execution, including redelivery and state updates.
- */
 @Slf4j
 @Service
-public class DeliveryService implements DeliveryResultListener {
+public class DeliveryService {
+
+    private static final Set<String> SSE_DELIVERY_TYPES = Set.of("sse", "server_sent_event");
 
     private final ThreadPoolTaskExecutor deliveryTaskExecutor;
-
     private final ScheduledExecutorService redeliveryTaskExecutor;
-
     private final CometConfig cometConfig;
-
     private final HorizonTracer tracer;
-
     private final CallbackUrlCache callbackUrlCache;
-
     private final Map<String, Integer> retryCounts;
-
     private final StateService stateService;
-
     private final CircuitBreakerCacheService circuitBreakerCacheService;
-
     private final DeliveryTaskFactory deliveryTaskFactory;
-
     private final DeDuplicationService deDuplicationService;
 
-
-    /**
-     * Constructs a {@code DeliveryService} with necessary dependencies.
-     *
-     * @param cometConfig                The {@code CometConfig} instance for configuration.
-     * @param tracer                     The {@code HorizonTracer} instance for creating spans.
-     * @param callbackUrlCache           The {@code CallbackUrlCache} instance for caching callback URLs.
-     * @param stateService               The {@code StateService} instance for managing event states.
-     * @param circuitBreakerCacheService The {@code CircuitBreakerCacheService} instance for managing circuit breaker states.
-     * @param deDuplicationService       The {@code DeDuplicationService} instance for handling duplicate events.
-     * @param deliveryTaskFactory        The {@code DeliveryTaskFactory} instance for creating delivery tasks.
-     */
     @Autowired
-    public DeliveryService(CometConfig cometConfig, HorizonTracer tracer, CallbackUrlCache callbackUrlCache, StateService stateService,
-                           CircuitBreakerCacheService circuitBreakerCacheService, DeDuplicationService deDuplicationService,
-                           DeliveryTaskFactory deliveryTaskFactory,
-                           @Qualifier("deliveryTaskExecutor") ThreadPoolTaskExecutor deliveryTaskExecutor,
-                           @Qualifier("redeliveryExecutorService") ScheduledExecutorService redeliveryTaskExecutor) {
+    public DeliveryService(
+            CometConfig cometConfig,
+            HorizonTracer tracer,
+            CallbackUrlCache callbackUrlCache,
+            StateService stateService,
+            CircuitBreakerCacheService circuitBreakerCacheService,
+            DeDuplicationService deDuplicationService,
+            DeliveryTaskFactory deliveryTaskFactory,
+            @Qualifier("deliveryTaskExecutor") ThreadPoolTaskExecutor deliveryTaskExecutor,
+            @Qualifier("redeliveryExecutorService") ScheduledExecutorService redeliveryTaskExecutor
+    ) {
         this.cometConfig = cometConfig;
         this.tracer = tracer;
         this.callbackUrlCache = callbackUrlCache;
@@ -85,216 +70,271 @@ public class DeliveryService implements DeliveryResultListener {
         this.circuitBreakerCacheService = circuitBreakerCacheService;
         this.deliveryTaskFactory = deliveryTaskFactory;
         this.deDuplicationService = deDuplicationService;
-
-        retryCounts = new HashMap<>();
-
+        this.retryCounts = new HashMap<>();
         this.deliveryTaskExecutor = deliveryTaskExecutor;
         this.redeliveryTaskExecutor = redeliveryTaskExecutor;
     }
 
-    /**
-     * Shuts down the delivery and redelivery task executors with a timeout to allow
-     * graceful termination of running tasks.
-     * <p>
-     * This method is annotated with {@code @PreDestroy} to ensure it is called when
-     * the bean is being destroyed.
-     */
     @PreDestroy
     private void stopTaskExecutorWithTimeout() {
         deliveryTaskExecutor.shutdown();
         redeliveryTaskExecutor.shutdown();
     }
 
-    /**
-     * Initiates the delivery of a subscription event.
-     * Creates a new delivery task and submits it to the main delivery task executor.
-     *
-     * @param subscriptionEventMessage The SubscriptionEventMessage to be delivered.
-     * @param messageSource            The source of the message.
-     */
-    public void deliver(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId messageSource) {
-        var callbackUrlOrEmptyStr = getCallbackUrlOrEmptyStr(subscriptionEventMessage);
-        // if callbackUrl is empty, we throw an CallbackUrlNotFoundException later, which gets handled
-
-        DeliveryTaskRecord deliveryTaskRecord = new DeliveryTaskRecord(subscriptionEventMessage, callbackUrlOrEmptyStr, 0, 0, this, deliveryTaskFactory, callbackUrlCache, null, messageSource, null);
-        var deliveryTask = deliveryTaskFactory.createNew(deliveryTaskRecord);
-
-        // Do not wait for thread
-        deliveryTaskExecutor.submit(tracer.withCurrentTraceContext(deliveryTask));
+    public CompletableFuture<Void> deliver(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId messageSource) {
+        return deliveryTaskExecutor
+                .submitCompletable(
+                        tracer.withCurrentTraceContext(() -> {
+                            final var deliverySpan = tracer.startSpan("delivery");
+                            deliverySpan.kind(Span.Kind.CLIENT);
+                            final DeliveryTask deliveryTask;
+                            try {
+                                deliveryTask = createDeliveryTask(subscriptionEventMessage, 0, 0, deliverySpan, messageSource);
+                            } catch (RuntimeException ex) {
+                                log.error("Could not start delivery of event with id {}", subscriptionEventMessage.getUuid(), ex);
+                                deliverySpan.error(ex);
+                                return;
+                            }
+                            executeDeliveryTask(deliveryTask, subscriptionEventMessage, deliverySpan, messageSource);
+                        })
+                );
     }
 
+    private DeliveryTask createDeliveryTask(
+            SubscriptionEventMessage message,
+            long backoffInterval,
+            int retryCount,
+            Span deliverySpan,
+            HorizonComponentId messageSource
+    ) {
+        final var callbackUrl = getCallbackUrlOrEmptyStr(message);
+        final var record = new DeliveryTaskRecord(message, callbackUrl, backoffInterval, retryCount, deliverySpan, messageSource);
+        return deliveryTaskFactory.createNew(record);
+    }
 
-    /**
-     * Handles the delivery result, updating the state and managing redelivery if necessary.
-     * <p>
-     * This method processes the information contained in the {@code DeliveryResult} and takes appropriate actions
-     * such as updating the delivery status, handling redelivery attempts, and managing circuit breaker states.
-     *
-     * @param deliveryResult The {@code DeliveryResult} containing information about the delivery outcome.
-     *                       It includes the delivery status, subscription event message, observation,
-     *                       and a flag indicating whether redelivery should be attempted.
-     */
-    @Override
-    public void handleDeliveryResult(DeliveryResult deliveryResult) {
-        var status = deliveryResult.status();
-        var subscriptionEventMessage = deliveryResult.subscriptionEventMessage();
-        var shouldRedeliver = deliveryResult.shouldRedeliver();
+    private CompletableFuture<Void> executeDeliveryTask(DeliveryTask deliveryTask, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {
+        deliveryTask
+                .call()
+                .thenAcceptAsync(
+                        outcome -> handleDeliveryOutcome(deliveryTask, outcome, message, deliverySpan, messageSource),
+                        deliveryTaskExecutor
+                )
+                .exceptionally(throwable -> {
+                    log.error("Unexpected error handling delivery outcome for event with id {}", message.getUuid(), throwable);
+                    return null;
+                });
 
-        // Status can only be FAILED or DELIVERED
-        // shouldRedeliver is only true on FAILED with CallbackException, InterruptedException, HazelcastNotActiveException or IOException
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private void handleDeliveryOutcome(DeliveryTask deliveryTask, DeliveryOutcome outcome, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {
+        try (var ignored = tracer.withSpanInScope(deliverySpan)) {
+            //@formatter:off
+            switch (outcome) {
+                case DeliveryOutcome.HttpResponseReceived(var statusCode, var reason) ->
+                        handleHttpResponse(deliveryTask, deliverySpan, message, messageSource, statusCode, reason);
+
+                case DeliveryOutcome.HttpRequestFailed(var ex) -> {
+                    deliveryTask.trackTransportFailureMetricsAndTrace(ex);
+                    redeliver(deliverySpan, message, messageSource, ex);
+                }
+
+                case DeliveryOutcome.RetryableFailure(var ex) ->
+                        redeliver(deliverySpan, message, messageSource, ex);
+
+                case DeliveryOutcome.CircuitBreakerOpen() ->
+                        finishDeliveryWithStateWaiting(deliverySpan, message, null);
+
+                case DeliveryOutcome.CallbackUrlMissing(var ex) ->
+                        finishDeliveryWithStateFailedOnMissingCallbackUrl(deliverySpan, message, ex);
+
+                case DeliveryOutcome.PermanentFailure(var ex) ->
+                        finishDeliveryWithStateFailed(deliverySpan, message, ex);
+
+                case DeliveryOutcome.AccessTokenUnavailable() ->
+                        abortWithoutStateUpdate(deliverySpan, message.getUuid());
+            }
+            //@formatter:on
+        }
+    }
+
+    private void handleHttpResponse(
+            DeliveryTask deliveryTask,
+            Span deliverySpan,
+            SubscriptionEventMessage message,
+            HorizonComponentId messageSource,
+            int statusCode,
+            String reason
+    ) {
+        if (cometConfig.getSuccessfulStatusCodes().contains(statusCode)) {
+            deliveryTask.trackDeliverySuccessMetrics();
+            finishDeliveryWithStateDelivered(deliverySpan, message);
+            return;
+        }
+
+        // the try-catch block is to preserve the old behavior (which was assumingly not intentional)
+        // ideally the CallbackUrlCache must handle all the exception cases
+        final Optional<DeliveryTargetInformation> deliveryTargetInformation;
+        try {
+            deliveryTargetInformation = callbackUrlCache.getDeliveryTargetInformation(message.getSubscriptionId());
+        } catch (Exception ex) {
+            deliveryTask.trackFailedHttpResponse(statusCode, reason);
+            finishDeliveryWithStateFailed(deliverySpan, message, ex);
+            return;
+        }
+
+        final var shouldRedeliver = deliveryTargetInformation
+                .map(DeliveryTargetInformation::getRetryableStatusCodes)
+                .orElse(cometConfig.getRedeliveryStatusCodes())
+                .contains(statusCode);
+
         if (shouldRedeliver) {
-            status = Status.DELIVERING;
-            var isRedelivering = tryToRedeliver(deliveryResult);
-            if (!isRedelivering) {
-                if (isOptedOutFromCircuitBreaker(subscriptionEventMessage.getSubscriptionId())) {
-                    status = Status.FAILED;
-                } else {
-                    status = Status.WAITING;
-                    openCircuitBreaker(subscriptionEventMessage);
-                }
-            }
-        }
-
-        // Status can be FAILED, DELIVERED, DELIVERING or WAITING, we don't want to set DELIVERING,
-        // because it was set before the acknowledgment. Therefore, only write state != DELIVERING
-        if (!status.equals(Status.DELIVERING) && !(deliveryResult.exception() instanceof CouldNotFetchAccessTokenException)) {
-            retryCounts.remove(subscriptionEventMessage.getUuid());
-
-            updateDeliveryState(status, subscriptionEventMessage, deliveryResult);
+            deliveryTask.trackRetryableHttpResponse(statusCode, reason);
+            redeliver(deliverySpan, message, messageSource, null);
+        } else {
+            deliveryTask.trackFailedHttpResponse(statusCode, reason);
+            finishDeliveryWithStateFailed(deliverySpan, message, null);
         }
     }
 
-    /**
-     * Updates the delivery state based on the status and other information from the DeliveryResult.
-     * This method also tracks the event for deduplication when necessary.
-     *
-     * @param status                   The final status of the delivery.
-     * @param subscriptionEventMessage The SubscriptionEventMessage associated with the delivery.
-     * @param deliveryResult           The DeliveryResult containing information about the delivery outcome.
-     */
-    private void updateDeliveryState(Status status, SubscriptionEventMessage subscriptionEventMessage, DeliveryResult deliveryResult) {
-        try (var ignored = tracer.withSpanInScope(deliveryResult.deliverySpan())) {
-            var afterSendFuture = stateService.updateState(status, subscriptionEventMessage, deliveryResult.exception());
-            if (status.equals(Status.DELIVERED) || status.equals(Status.FAILED)) {
-                var deliveryTypeOfSubscription = callbackUrlCache
-                        .getDeliveryTargetInformation(subscriptionEventMessage.getSubscriptionId())
-                        .map(DeliveryTargetInformation::getDeliveryType);
-
-                if (status == Status.FAILED
-                        && deliveryTypeOfSubscription.isPresent()
-                        && (deliveryTypeOfSubscription.get().equals("sse") || deliveryTypeOfSubscription.get().equals("server_sent_event"))
-                        && deliveryResult.exception() instanceof CallbackUrlNotFoundException) {
-
-                    log.warn("Event with id {} and deliveryType {} and error {} was skipped by deduplication",
-                            subscriptionEventMessage.getUuid(),
-                            deliveryTypeOfSubscription.orElse("unknown"),
-                            deliveryResult.exception().getClass().getSimpleName());
-
-                    return;
-                }
-
-                afterSendFuture.thenAccept(result -> trackEventForDeduplication(subscriptionEventMessage));
-            }
+    private void finishDeliveryWithStateUpdate(Span deliverySpan, String subscriptionEventMessageUuid, Runnable updateFn) {
+        retryCounts.remove(subscriptionEventMessageUuid);
+        try {
+            updateFn.run();
         } finally {
-            deliveryResult.deliverySpan().finish();
+            deliverySpan.finish();
+            log.debug("Finished working on delivering message with id {}", subscriptionEventMessageUuid);
         }
     }
 
-    /**
-     * Checks if a subscription has opted out from the circuit breaker based on the subscription ID.
-     *
-     * @param subscriptionId The ID of the subscription to check.
-     * @return True if the subscription has opted out from the circuit breaker; otherwise, false.
-     */
+    private void finishDeliveryWithStateDelivered(Span deliverySpan, SubscriptionEventMessage message) {
+        finishDeliveryWithStateUpdate(
+                deliverySpan,
+                message.getUuid(),
+                () -> stateService
+                        .updateState(Status.DELIVERED, message, null)
+                        .thenAccept(result -> trackEventForDeduplication(message))
+        );
+    }
+
+    private void finishDeliveryWithStateFailed(Span deliverySpan, SubscriptionEventMessage message, @Nullable Exception exception) {
+        finishDeliveryWithStateUpdate(
+                deliverySpan,
+                message.getUuid(),
+                () -> stateService
+                        .updateState(Status.FAILED, message, exception)
+                        .thenAccept(result -> trackEventForDeduplication(message))
+        );
+    }
+
+    private void finishDeliveryWithStateFailedOnMissingCallbackUrl(Span deliverySpan, SubscriptionEventMessage message, Exception exception) {
+        finishDeliveryWithStateUpdate(deliverySpan, message.getUuid(), () -> {
+            var afterSendFuture = stateService.updateState(Status.FAILED, message, exception);
+            var sseDeliveryType = callbackUrlCache
+                    .getDeliveryTargetInformation(message.getSubscriptionId())
+                    .map(DeliveryTargetInformation::getDeliveryType)
+                    .filter(SSE_DELIVERY_TYPES::contains);
+
+            if (sseDeliveryType.isPresent()) {
+                log.warn("Event with id {} and deliveryType {} and error {} was skipped by deduplication",
+                        message.getUuid(),
+                        sseDeliveryType.get(),
+                        exception.getClass().getSimpleName());
+                return;
+            }
+
+            afterSendFuture.thenAccept(result -> trackEventForDeduplication(message));
+        });
+    }
+
+    private void finishDeliveryWithStateWaiting(Span deliverySpan, SubscriptionEventMessage message, @Nullable Exception exception) {
+        finishDeliveryWithStateUpdate(
+                deliverySpan,
+                message.getUuid(),
+                () -> stateService.updateState(Status.WAITING, message, exception)
+        );
+    }
+
+    private void abortWithoutStateUpdate(Span deliverySpan, String subscriptionEventMessageUuid) {
+        retryCounts.remove(subscriptionEventMessageUuid);
+        deliverySpan.finish();
+        log.debug("Aborted delivery without state update for message with id {}", subscriptionEventMessageUuid);
+    }
+
+    private void redeliver(Span deliverySpan, SubscriptionEventMessage message, HorizonComponentId messageSource, @Nullable Exception exception) {
+        final var eventUuid = message.getUuid();
+        final var retryCount = retryCounts.getOrDefault(eventUuid, 0);
+        if (retryCount >= cometConfig.getMaxRetries()) {
+            log.info("Retries for event with id {} exhausted (Retry {}/{})", eventUuid, retryCount, cometConfig.getMaxRetries());
+            deliverySpan.annotate("retries exhausted!");
+            finishDeliveryOnRedeliveryFailure(deliverySpan, message, exception);
+            return;
+        }
+
+        final var backoffInterval = increaseAndGetBackOffInterval(eventUuid); // increases retryCount by 1
+        final var redeliverTask = createDeliveryTask(message, backoffInterval, retryCount, deliverySpan, messageSource);
+
+        log.info("Scheduling redelivery task for event with id {} and a delay of {}ms (Retry {}/{})",
+                eventUuid, backoffInterval, retryCount, cometConfig.getMaxRetries());
+
+        try {
+            redeliveryTaskExecutor.schedule(
+                    tracer.withCurrentTraceContext(() ->
+                            executeDeliveryTask(redeliverTask, message, deliverySpan, messageSource)),
+                    backoffInterval,
+                    TimeUnit.MILLISECONDS
+            );
+        } catch (Exception e) {
+            log.warn("Unable to schedule redelivery for the message with uuid {}", eventUuid, e);
+            finishDeliveryOnRedeliveryFailure(deliverySpan, message, exception);
+        }
+    }
+
+    private void finishDeliveryOnRedeliveryFailure(Span deliverySpan, SubscriptionEventMessage message, @Nullable Exception exception) {
+        if (isOptedOutFromCircuitBreaker(message.getSubscriptionId())) {
+            finishDeliveryWithStateFailed(deliverySpan, message, exception);
+        } else {
+            openCircuitBreaker(message);
+            finishDeliveryWithStateWaiting(deliverySpan, message, exception);
+        }
+    }
+
     private boolean isOptedOutFromCircuitBreaker(String subscriptionId) {
         return callbackUrlCache.getDeliveryTargetInformation(subscriptionId)
                 .map(DeliveryTargetInformation::isOptOutCircuitBreaker)
                 .orElse(false);
     }
 
-    /**
-     * Tracks an event with its key in the deduplication cache.
-     *
-     * @param subscriptionEventMessage The SubscriptionEventMessage to track for deduplication.
-     */
-    private void trackEventForDeduplication(SubscriptionEventMessage subscriptionEventMessage) {
+    private void trackEventForDeduplication(SubscriptionEventMessage message) {
         try {
-            var oldValue = deDuplicationService.track(subscriptionEventMessage);
-            log.debug("Message with id {} was DELIVERED/FAILED and {} tracked ({}) already for deduplication!", subscriptionEventMessage.getUuid(), Objects.nonNull(oldValue) ? "was" : "was NOT", oldValue);
-        } catch (HazelcastInstanceNotActiveException hazelcastInstanceNotActiveException) {
-            log.error("Hazelcast shutdown, wherefore we could not track deduplication for event with id {}", subscriptionEventMessage.getUuid(), hazelcastInstanceNotActiveException);
+            var oldValue = deDuplicationService.track(message);
+            log.debug("Message with id {} was DELIVERED/FAILED and {} tracked ({}) already for deduplication!",
+                    message.getUuid(), Objects.nonNull(oldValue) ? "was" : "was NOT", oldValue);
+        } catch (HazelcastInstanceNotActiveException hazelcastEx) {
+            log.error("Hazelcast shutdown, wherefore we could not track deduplication for event with id {}",
+                    message.getUuid(), hazelcastEx);
         } catch (Exception ex) {
-            log.error("Unknown error, could not track deduplication for event with id {}!", subscriptionEventMessage.getUuid(), ex);
+            log.error("Unknown error, could not track deduplication for event with id {}!",
+                    message.getUuid(), ex);
         }
     }
 
-    /**
-     * Calculates exponential backoff based on {@link CometConfig} and increases the retry count.
-     *
-     * @param uuid The UUID of the event for which to calculate the backoff interval.
-     * @return The calculated backoff interval in milliseconds.
-     */
     private long increaseAndGetBackOffInterval(String uuid) {
-        int retries = Optional.ofNullable(retryCounts.get(uuid)).orElse(0);
+        int retries = retryCounts.getOrDefault(uuid, 0);
         retryCounts.put(uuid, retries + 1);
 
-        return Math.min(Math.round(Math.pow(cometConfig.getBackoffMultiplier(), retries) * cometConfig.getInitialBackoffIntervalInMs()), cometConfig.getMaxBackoffIntervalInMs());
+        return Math.min(
+                Math.round(Math.pow(cometConfig.getBackoffMultiplier(), retries) * cometConfig.getInitialBackoffIntervalInMs()),
+                cometConfig.getMaxBackoffIntervalInMs()
+        );
     }
 
-    /**
-     * Tries to get the current callbackUrl from the callbackUrlCache. If not available, use additional fields.
-     *
-     * @param subscriptionEventMessage The SubscriptionEventMessage for which to get the callbackUrl.
-     * @return The callbackUrl obtained from the cache or additional fields.
-     */
     private String getCallbackUrlOrEmptyStr(SubscriptionEventMessage subscriptionEventMessage) {
-        var callbackUrlCacheEntry = callbackUrlCache.getDeliveryTargetInformation(subscriptionEventMessage.getSubscriptionId());
-        return callbackUrlCacheEntry.map(deliveryTargetInformation ->
-                Optional.ofNullable(deliveryTargetInformation.getUrl()).orElse("")).orElse("");
+        return callbackUrlCache.getDeliveryTargetInformation(subscriptionEventMessage.getSubscriptionId())
+                .map(DeliveryTargetInformation::getUrl)
+                .orElse("");
     }
 
-    /**
-     * Tries to redeliver an event with exponential backoff in the redelivery thread pool.
-     *
-     * @param deliveryResult The DeliveryResult containing information about the original delivery.
-     * @return True if redelivery is scheduled; otherwise, false if the maximum retries are reached.
-     */
-    private boolean tryToRedeliver(DeliveryResult deliveryResult) {
-        var subscriptionEventMessage = deliveryResult.subscriptionEventMessage();
-        var deliverySpan = deliveryResult.deliverySpan();
-
-        var eventUuid = subscriptionEventMessage.getUuid();
-        var retryCount = Optional.ofNullable(retryCounts.get(eventUuid)).orElse(0);
-        if (retryCount >= cometConfig.getMaxRetries()) {
-            log.info("Retries for event with id {} exhausted (Retry {}/{})", eventUuid, retryCount, cometConfig.getMaxRetries());
-            deliverySpan.annotate("retries exhausted!");
-            return false;
-        }
-
-        var backoffInterval = increaseAndGetBackOffInterval(eventUuid); // increases retryCount by 1
-        var callbackUrlOrEmptyStr = getCallbackUrlOrEmptyStr(subscriptionEventMessage);
-
-        log.info("Scheduling redelivery task for event with id {} and a delay of {}ms (Retry {}/{})",
-                eventUuid, backoffInterval, retryCount, cometConfig.getMaxRetries());
-
-
-        DeliveryTaskRecord deliveryTaskRecord = new DeliveryTaskRecord(subscriptionEventMessage, callbackUrlOrEmptyStr, backoffInterval, retryCount, this, deliveryTaskFactory, callbackUrlCache, deliverySpan, deliveryResult.messageSource(), null);
-        var redeliverTask = deliveryTaskFactory.createNew(deliveryTaskRecord);
-
-        try {
-            redeliveryTaskExecutor.schedule(tracer.withCurrentTraceContext(redeliverTask), backoffInterval, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            log.warn("Unable to schedule redelivery for the message with uuid {}", subscriptionEventMessage.getUuid(), e);
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * Opens the circuit breaker for a subscription event.
-     *
-     * @param subscriptionEventMessage The SubscriptionEventMessage for which to open the circuit breaker.
-     */
     private void openCircuitBreaker(SubscriptionEventMessage subscriptionEventMessage) {
         circuitBreakerCacheService.openCircuitBreaker(
                 subscriptionEventMessage.getSubscriptionId(),

@@ -5,25 +5,15 @@
 package de.telekom.horizon.comet.model;
 
 import brave.Span;
-import brave.internal.Nullable;
 import de.telekom.eni.pandora.horizon.model.event.SubscriptionEventMessage;
 import de.telekom.eni.pandora.horizon.model.meta.HorizonComponentId;
-import de.telekom.horizon.comet.cache.CallbackUrlCache;
-import de.telekom.horizon.comet.service.DeliveryResultListener;
-import de.telekom.horizon.comet.service.DeliveryTaskFactory;
-import org.springframework.context.ApplicationContext;
 
-public record DeliveryTaskRecord (
+public record DeliveryTaskRecord(
         SubscriptionEventMessage subscriptionEventMessage,
         String callbackUrl,
         long backoffInterval,
         int retryCount,
-        DeliveryResultListener deliveryResultListener,
-        DeliveryTaskFactory deliveryTaskFactory,
-        CallbackUrlCache callbackUrlCache,
-        @Nullable Span deliverySpan,
-        HorizonComponentId messageSource,
-        ApplicationContext context
+        Span deliverySpan,
+        HorizonComponentId messageSource
 ) {
 }
-

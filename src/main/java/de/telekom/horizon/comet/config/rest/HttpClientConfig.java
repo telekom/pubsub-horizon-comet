@@ -5,76 +5,86 @@
 package de.telekom.horizon.comet.config.rest;
 
 import de.telekom.horizon.comet.config.CometConfig;
-import org.apache.http.client.config.RequestConfig;
-import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClientBuilder;
-import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.config.TlsConfig;
+import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
+import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
+import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
+import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
+import org.apache.hc.core5.http.config.Http1Config;
+import org.apache.hc.core5.http2.HttpVersionPolicy;
+import org.apache.hc.core5.http2.config.H2Config;
+import org.apache.hc.core5.reactor.IOReactorConfig;
+import org.apache.hc.core5.util.Timeout;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-
 /**
- * The {@code HttpClientConfig} class for creating and configuring the components related to HTTP client functionality.
+ * Configuration class for creating and configuring the async HTTP client components.
  */
 @Configuration
 public class HttpClientConfig {
 
-    /**
-     * The CometConfig instance for retrieving configuration parameters.
-     */
     private final CometConfig cometConfig;
 
-    /**
-     * Construct of a new {@code HttpClientConfig} with the specified CometConfig.
-     * @param cometConfig The CometConfig instance for retrieving configuration parameters.
-     */
     @Autowired
     public HttpClientConfig(CometConfig cometConfig) {
         this.cometConfig = cometConfig;
     }
 
-    /**
-     * Creates and configures the {@code PoolingHttpClientConnectionManager} bean used for managing HTTP connections.
-     *
-     * @return The configured {@code PoolingHttpClientConnectionManager} bean.
-     */
-    @Bean
-    public PoolingHttpClientConnectionManager poolingHttpClientConnectionManager() {
-        var connectionManager = new PoolingHttpClientConnectionManager();
-        connectionManager.setMaxTotal(cometConfig.getMaxConnections());
-        connectionManager.setDefaultMaxPerRoute(cometConfig.getMaxConnections());
-        return connectionManager;
-    }
-
-    /**
-     * Creates and configures the {@code RequestConfig} bean for request timeout settings.
-     *
-     * @return The configured {@code RequestConfig} bean.
-     */
     @Bean
     public RequestConfig requestConfig() {
+        final var maxTimeout = Timeout.ofMilliseconds(cometConfig.getMaxTimeout());
         return RequestConfig.custom()
-                .setConnectionRequestTimeout((int) cometConfig.getMaxTimeout())
-                .setConnectTimeout((int) cometConfig.getMaxTimeout())
-                .setSocketTimeout((int) cometConfig.getMaxTimeout())
+                .setConnectionRequestTimeout(maxTimeout)
+                .setResponseTimeout(maxTimeout)
                 .build();
     }
 
-    /**
-     * Creates and configures the {@code CloseableHttpClient} bean using the provided connection manager and request config.
-     *
-     * @param poolingHttpClientConnectionManager The PoolingHttpClientConnectionManager bean.
-     * @param requestConfig                      The RequestConfig bean.
-     * @return The configured CloseableHttpClient bean.
-     */
     @Bean
-    public CloseableHttpClient httpClient(PoolingHttpClientConnectionManager poolingHttpClientConnectionManager, RequestConfig requestConfig) {
-        return HttpClientBuilder
-                .create()
-                .setConnectionManager(poolingHttpClientConnectionManager)
-                .setDefaultRequestConfig(requestConfig)
-                .disableCookieManagement()
+    public PoolingAsyncClientConnectionManager poolingAsyncClientConnectionManager() {
+        final var maxTimeout = Timeout.ofMilliseconds(cometConfig.getMaxTimeout());
+        return PoolingAsyncClientConnectionManagerBuilder.create()
+                .setDefaultConnectionConfig(ConnectionConfig.custom()
+                        .setConnectTimeout(maxTimeout)
+                        .setSocketTimeout(maxTimeout)
+                        .build())
+                .setDefaultTlsConfig(TlsConfig.custom()
+                        .setVersionPolicy(HttpVersionPolicy.NEGOTIATE)
+                        .setHandshakeTimeout(maxTimeout)
+                        .build())
+                .setMessageMultiplexing(true)
+                .setMaxConnTotal(cometConfig.getMaxConnections())
+                .setMaxConnPerRoute(cometConfig.getMaxConnections())
                 .build();
+    }
+
+    @Bean
+    public IOReactorConfig ioReactorConfig() {
+        return IOReactorConfig.custom()
+                .setSoTimeout(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
+                .build();
+    }
+
+    @Bean
+    public CloseableHttpAsyncClient httpAsyncClient(
+            PoolingAsyncClientConnectionManager poolingAsyncClientConnectionManager,
+            RequestConfig requestConfig,
+            IOReactorConfig ioReactorConfig) {
+        final var client = HttpAsyncClients.custom()
+                .setConnectionManager(poolingAsyncClientConnectionManager)
+                .setIOReactorConfig(ioReactorConfig)
+                .setDefaultRequestConfig(requestConfig)
+                .evictExpiredConnections()
+                .evictIdleConnections(Timeout.ofMilliseconds(cometConfig.getMaxTimeout()))
+                .disableCookieManagement()
+                .disableAutomaticRetries()
+                .disableRedirectHandling()
+                .build();
+        client.start();
+
+        return client;
     }
 }
