@@ -27,6 +27,7 @@ import org.springframework.stereotype.Service;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -106,8 +107,8 @@ public class DeliveryService {
     }
 
     private CompletableFuture<Void> executeDeliveryTask(DeliveryTask deliveryTask, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {
-        final var deliveryTaskOutcome = deliveryTask.call();
-        deliveryTaskOutcome
+        deliveryTask
+                .call()
                 .thenAcceptAsync(
                         outcome -> handleDeliveryOutcome(deliveryTask, outcome, message, deliverySpan, messageSource),
                         deliveryTaskExecutor
@@ -117,7 +118,7 @@ public class DeliveryService {
                     return null;
                 });
 
-        return deliveryTaskOutcome.thenRunAsync(() -> {}, deliveryTaskExecutor);
+        return CompletableFuture.completedFuture(null);
     }
 
     private void handleDeliveryOutcome(DeliveryTask deliveryTask, DeliveryOutcome outcome, SubscriptionEventMessage message, Span deliverySpan, HorizonComponentId messageSource) {
@@ -165,8 +166,18 @@ public class DeliveryService {
             return;
         }
 
-        final var shouldRedeliver = callbackUrlCache
-                .getDeliveryTargetInformation(message.getSubscriptionId())
+        // the try-catch block is to preserve the old behavior (which was assumingly not intentional)
+        // ideally the CallbackUrlCache must handle all the exception cases
+        final Optional<DeliveryTargetInformation> deliveryTargetInformation;
+        try {
+            deliveryTargetInformation = callbackUrlCache.getDeliveryTargetInformation(message.getSubscriptionId());
+        } catch (Exception ex) {
+            deliveryTask.trackFailedHttpResponse(statusCode, reason);
+            finishDeliveryWithStateFailed(deliverySpan, message, ex);
+            return;
+        }
+
+        final var shouldRedeliver = deliveryTargetInformation
                 .map(DeliveryTargetInformation::getRetryableStatusCodes)
                 .orElse(cometConfig.getRedeliveryStatusCodes())
                 .contains(statusCode);
