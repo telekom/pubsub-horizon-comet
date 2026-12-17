@@ -21,14 +21,10 @@ import de.telekom.horizon.comet.model.DeliveryOutcome;
 import de.telekom.horizon.comet.model.DeliveryTaskRecord;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.hc.core5.concurrent.FutureCallback;
-import org.apache.hc.core5.http.HttpResponse;
 import org.springframework.http.HttpStatus;
 
 import java.io.IOException;
-import java.util.Objects;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 
 import static de.telekom.eni.pandora.horizon.metrics.HorizonMetricsConstants.*;
@@ -129,33 +125,16 @@ public class DeliveryTask implements Callable<CompletableFuture<DeliveryOutcome>
 
     private CompletableFuture<DeliveryOutcome> deliver() {
         deliverySpan.annotate("make callback request");
-        final var outcomeFuture = new CompletableFuture<DeliveryOutcome>();
-
         try {
-            restClient.callback(subscriptionEventMessage, callbackUrlOrEmptyStr, new FutureCallback<>() {
-                @Override
-                public void completed(HttpResponse response) {
-                    final var reasonPhrase = Objects.requireNonNullElse(response.getReasonPhrase(), "");
-                    outcomeFuture.complete(new DeliveryOutcome.HttpResponseReceived(
-                            response.getCode(),
-                            reasonPhrase
-                    ));
-                }
+            return restClient
+                    .callback(subscriptionEventMessage, callbackUrlOrEmptyStr)
+                    .handle((response, throwable) -> {
+                        if (throwable != null) {
+                            return new DeliveryOutcome.HttpRequestFailed((throwable instanceof Exception ex) ? ex : new RuntimeException(throwable));
+                        }
+                        return new DeliveryOutcome.HttpResponseReceived(response.getCode(), response.getReasonPhrase());
+                    });
 
-                @Override
-                public void failed(Exception ex) {
-                    outcomeFuture.complete(new DeliveryOutcome.HttpRequestFailed(ex));
-                }
-
-                @Override
-                public void cancelled() {
-                    outcomeFuture.complete(new DeliveryOutcome.HttpRequestFailed(
-                            new CancellationException("Delivery request to '" + callbackUrlOrEmptyStr + "' was cancelled")
-                    ));
-                }
-            });
-
-            return outcomeFuture;
         } catch (JsonProcessingException jsonEx) {
             log.error("Could not process json for event with id {}: {}",
                     subscriptionEventMessage.getUuid(), formatCause(jsonEx));

@@ -38,6 +38,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -143,10 +146,9 @@ public class RestClient {
      * @param callbackUrl              The callbackUrl to which the event should be sent.
      * @throws IOException If an IO error occurs while making the HTTP request.
      */
-    public void callback(
+    public CompletableFuture<HttpResponse> callback(
             final SubscriptionEventMessage subscriptionEventMessage,
-            final String callbackUrl,
-            final FutureCallback<HttpResponse> responseHandler
+            final String callbackUrl
     ) throws IOException, CouldNotFetchAccessTokenException {
         // encodes the payload into UTF-8
         final var payload = objectMapper.writeValueAsBytes(subscriptionEventMessage.getEvent());
@@ -165,26 +167,40 @@ public class RestClient {
             callbackSpan.tag("callbackUrl", callbackUrl);
             log.info("Executing callback for EventMessage with id '{}' at '{}'", subscriptionEventMessage.getUuid(), callbackUrl);
 
-            httpClient.execute(
+            final var responseFuture = new CompletableFuture<HttpResponse>();
+
+            final var httpExecuteFuture = httpClient.execute(
                     request,
                     asyncResponseConsumer,
                     new FutureCallback<>() {
                         @Override
                         public void completed(HttpResponse response) {
                             callbackSpan.finish();
-                            responseHandler.completed(response);
+                            responseFuture.complete(response);
+                            //responseHandler.completed(response);
                         }
 
                         @Override
                         public void failed(Exception ex) {
                             callbackSpan.finish();
-                            responseHandler.failed(ex);
+                            responseFuture.completeExceptionally(ex);
+                            //responseHandler.failed(ex);
                         }
 
                         @Override
                         public void cancelled() {
                             callbackSpan.finish();
-                            responseHandler.cancelled();
+                            responseFuture.cancel(true);
+                            // responseHandler.cancelled();
+                        }
+                    });
+
+
+            return responseFuture
+                    .orTimeout(cometConfig.getMaxTimeout(), TimeUnit.MILLISECONDS)
+                    .whenComplete((response, ex) -> {
+                        if (ex instanceof TimeoutException) {
+                            httpExecuteFuture.cancel(true);
                         }
                     });
         } catch (Exception ex) {
