@@ -177,21 +177,18 @@ public class RestClient {
                         public void completed(HttpResponse response) {
                             callbackSpan.finish();
                             responseFuture.complete(response);
-                            //responseHandler.completed(response);
                         }
 
                         @Override
                         public void failed(Exception ex) {
                             callbackSpan.finish();
                             responseFuture.completeExceptionally(ex);
-                            //responseHandler.failed(ex);
                         }
 
                         @Override
                         public void cancelled() {
                             callbackSpan.finish();
                             responseFuture.cancel(true);
-                            // responseHandler.cancelled();
                         }
                     });
 
