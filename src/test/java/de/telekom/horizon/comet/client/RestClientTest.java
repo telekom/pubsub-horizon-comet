@@ -59,8 +59,6 @@ class RestClientTest extends AbstractIntegrationTest {
     @Mock
     ApplicationContext context;
     @Mock
-    FutureCallback<HttpResponse> futureCallback;
-    @Mock
     HttpResponse response;
     @Mock
     DebugSpanWrapper callbackSpan;
@@ -93,7 +91,7 @@ class RestClientTest extends AbstractIntegrationTest {
         final var subscriptionEventMessage = generateCallbackSubscriptionEventMessage();
         final var callbackUrl = "https://test.de";
 
-        assertDoesNotThrow(() -> restClient.callback(subscriptionEventMessage, callbackUrl, futureCallback));
+        assertDoesNotThrow(() -> restClient.callback(subscriptionEventMessage, callbackUrl));
 
         // check if internal headers are not in request
         verify(closeableHttpClient).execute(
@@ -150,7 +148,6 @@ class RestClientTest extends AbstractIntegrationTest {
         verify(horizonTracer).addTagsToSpanFromSubscriptionEventMessage(callbackSpan, subscriptionEventMessage);
         verify(callbackSpan).tag("callbackUrl", callbackUrl);
         verify(callbackSpan).finish();
-        verify(futureCallback).completed(any());
     }
 
 }

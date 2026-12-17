@@ -25,8 +25,6 @@ import de.telekom.horizon.comet.model.DeliveryTaskRecord;
 import de.telekom.horizon.comet.test.utils.ObjectGenerator;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.apache.hc.core5.concurrent.FutureCallback;
-import org.apache.hc.core5.http.HttpResponse;
 import org.apache.hc.core5.http.message.BasicHttpResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -44,6 +42,7 @@ import org.springframework.http.HttpStatus;
 
 import java.io.IOException;
 import java.net.SocketTimeoutException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 
@@ -58,7 +57,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.startsWith;
-import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.never;
@@ -190,10 +189,9 @@ class DeliveryTaskTest {
         void setUpRestClient() throws IOException, CouldNotFetchAccessTokenException {
             meterRegistry = new SimpleMeterRegistry();
             reset(restClient);
-            doAnswer(invocation -> {
-                invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE));
-                return null;
-            }).when(restClient).callback(any(), anyString(), any());
+            doReturn(CompletableFuture.completedFuture(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)))
+                    .when(restClient)
+                    .callback(any(), anyString());
         }
 
         @Test
@@ -230,7 +228,7 @@ class DeliveryTaskTest {
             verify(deliverySpan, never()).annotate("Circuit Breaker open! Delivery skipped");
             verify(deliverySpan).annotate("make callback request");
 
-            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
         }
 
         @Test
@@ -267,7 +265,7 @@ class DeliveryTaskTest {
             verify(deliverySpan).annotate("retry attempt 3");
             verify(deliverySpan).annotate("waited 1500 milliseconds for backoff");
             verify(deliverySpan).annotate("make callback request");
-            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
         }
 
         @Test
@@ -394,7 +392,7 @@ class DeliveryTaskTest {
             // given
             var invalidUriException = new IllegalArgumentException("Illegal character in URI");
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
-            doThrow(invalidUriException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            doThrow(invalidUriException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
             when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
             when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
 
@@ -458,7 +456,7 @@ class DeliveryTaskTest {
             // given
             var tokenException = new CouldNotFetchAccessTokenException(new RuntimeException("OIDC unreachable"));
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
-            doThrow(tokenException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            doThrow(tokenException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
             when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
             when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
 
@@ -498,7 +496,7 @@ class DeliveryTaskTest {
         void shouldEmitFailedWithSpanErrorOnUncheckedTokenExceptions(RuntimeException tokenException) throws Exception {
             // given
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
-            doThrow(tokenException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            doThrow(tokenException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
             when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
             when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
 
@@ -555,7 +553,7 @@ class DeliveryTaskTest {
             // given
             var jsonException = JsonMappingException.from((JsonGenerator) null, "Failed to serialize event");
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
-            doThrow(jsonException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            doThrow(jsonException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
             when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
             when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
 
@@ -618,7 +616,7 @@ class DeliveryTaskTest {
         void shouldEmitRetryableFailedOnIoException(IOException ioException) throws Exception {
             // given
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
-            doThrow(ioException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            doThrow(ioException).when(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
             when(metricsHelper.buildTagsFromSubscriptionEventMessage(eventMessage)).thenReturn(Tags.empty());
             when(metricsHelper.getRegistry()).thenReturn(meterRegistry);
 
@@ -669,13 +667,9 @@ class DeliveryTaskTest {
             // given
             when(circuitBreakerCacheService.isCircuitBreakerOpenOrChecking(TEST_SUBSCRIPTION_ID)).thenReturn(false);
             reset(restClient);
-            doAnswer(
-                    invocation -> {
-                        invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE));
-                        return null;
-                    })
+            doReturn(CompletableFuture.completedFuture(new BasicHttpResponse(SUCCESSFUL_STATUS_CODE)))
                     .when(restClient)
-                    .callback(any(), anyString(), any());
+                    .callback(any(), anyString());
 
             var record = new DeliveryTaskRecord(
                     eventMessage,
@@ -698,7 +692,7 @@ class DeliveryTaskTest {
             }
 
             // then
-            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL), any());
+            verify(restClient).callback(eq(eventMessage), eq(CALLBACK_URL));
             verify(deliverySpan, never()).error(any());
             verify(deliverySpan, never()).finish();
         }
@@ -731,13 +725,9 @@ class DeliveryTaskTest {
             // given
             var httpStatus = HttpStatus.TOO_MANY_REQUESTS;
             reset(restClient);
-            doAnswer(
-                    invocation -> {
-                        invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(httpStatus.value()));
-                        return null;
-                    })
+            doReturn(CompletableFuture.completedFuture(new BasicHttpResponse(httpStatus.value())))
                     .when(restClient)
-                    .callback(any(), anyString(), any());
+                    .callback(any(), anyString());
 
             // when
             var result = createTask().call();
@@ -763,13 +753,9 @@ class DeliveryTaskTest {
             // given
             var httpStatus = HttpStatus.GONE;
             reset(restClient);
-            doAnswer(
-                    invocation -> {
-                        invocation.<FutureCallback<HttpResponse>>getArgument(2).completed(new BasicHttpResponse(httpStatus.value()));
-                        return null;
-                    })
+            doReturn(CompletableFuture.completedFuture(new BasicHttpResponse(httpStatus.value())))
                     .when(restClient)
-                    .callback(any(), anyString(), any());
+                    .callback(any(), anyString());
 
             // when
             var result = createTask().call();
