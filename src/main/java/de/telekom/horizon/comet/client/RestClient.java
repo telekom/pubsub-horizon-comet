@@ -193,13 +193,15 @@ public class RestClient {
                     });
 
 
-            return responseFuture
+            responseFuture
                     .orTimeout(cometConfig.getMaxTimeout(), TimeUnit.MILLISECONDS)
                     .whenComplete((response, ex) -> {
                         if (ex instanceof TimeoutException) {
                             httpExecuteFuture.cancel(true);
                         }
                     });
+
+            return responseFuture;
         } catch (Exception ex) {
             callbackSpan.finish();
             throw ex;
