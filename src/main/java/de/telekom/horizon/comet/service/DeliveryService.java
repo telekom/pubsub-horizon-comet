@@ -84,14 +84,20 @@ public class DeliveryService {
     public CompletableFuture<Void> deliver(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId messageSource) {
         return deliveryTaskExecutor
                 .submitCompletable(
-                        tracer.withCurrentContext(() -> {
+                        tracer.withCurrentTraceContext(() -> {
                             final var deliverySpan = tracer.startSpan("delivery");
                             deliverySpan.kind(Span.Kind.CLIENT);
-                            final var deliveryTask = createDeliveryTask(subscriptionEventMessage, 0, 0, deliverySpan, messageSource);
-                            return executeDeliveryTask(deliveryTask, subscriptionEventMessage, deliverySpan, messageSource);
+                            final DeliveryTask deliveryTask;
+                            try {
+                                deliveryTask = createDeliveryTask(subscriptionEventMessage, 0, 0, deliverySpan, messageSource);
+                            } catch (RuntimeException ex) {
+                                log.error("Could not start delivery of event with id {}", subscriptionEventMessage.getUuid(), ex);
+                                deliverySpan.error(ex);
+                                return;
+                            }
+                            executeDeliveryTask(deliveryTask, subscriptionEventMessage, deliverySpan, messageSource);
                         })
-                )
-                .thenCompose(Function.identity());
+                );
     }
 
     private DeliveryTask createDeliveryTask(
