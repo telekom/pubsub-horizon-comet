@@ -166,13 +166,13 @@ public class SubscribedEventMessageHandler {
      * @param clientId                 The message source identified by HorizonComponentId.
      * @return CompletableFuture for the DELIVERING status sending
      */
-    private CompletableFuture<SendResult<String, String>> deliverEvent(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId clientId){
+    private CompletableFuture<SendResult<String, String>> deliverEvent(SubscriptionEventMessage subscriptionEventMessage, HorizonComponentId clientId) {
         log.debug("Set event to DELIVERING and start delivery for subscriptionId {}", subscriptionEventMessage.getSubscriptionId());
         CompletableFuture<SendResult<String, String>> afterStatusSendFuture = stateService.updateState(Status.DELIVERING, subscriptionEventMessage, null);
         cometMetrics.recordE2eEventLatencyAndExtendMetadata(subscriptionEventMessage, MetricNames.EndToEndLatencyTardis, clientId);
-        final var deliveryOutcomeFuture = deliveryService.deliver(subscriptionEventMessage, clientId); // Starts async task in pool
+        final var deliveryStartedFuture = deliveryService.deliver(subscriptionEventMessage, clientId); // Starts async task in pool
 
-        return deliveryOutcomeFuture
+        return deliveryStartedFuture
                 // error handling is done in DeliveryService
                 .exceptionally(ex -> null)
                 .thenCombine(afterStatusSendFuture, (unused, stringStringSendResult) -> stringStringSendResult);
